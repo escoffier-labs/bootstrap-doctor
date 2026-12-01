@@ -92,3 +92,62 @@ observed session, instruction-loading equivalence or behavior guarantee.
 Timestamp granularity can limit change detection, access times may change,
 and transient changes restored between reads can escape detection. A valid
 truncated row does not establish that its full instructions reached a session.
+
+## Preview one reference section
+
+```bash
+bootstrap-doctor preview-codex --repo /absolute/repository --handoff handoff.json --manifest preview.json
+```
+
+The caller obtains repository owner review of the local manifest. Its single
+selection opts in one reference-only section. The manifest supplies data for
+the preview and grants no authorization.
+
+```json
+{
+  "schema": "bootstrap_doctor.codex_preview_manifest",
+  "schema_version": 1,
+  "source": "AGENTS.md",
+  "sha256": "<full lowercase SHA-256 of the source bytes>",
+  "start": 424,
+  "end": 1216,
+  "heading": "## Tool reference",
+  "destination": "docs/tool-reference.md"
+}
+```
+
+Use repository-relative paths. The source must be selected by the freshly
+validated handoff. The zero-based start and exclusive end offsets must span one
+complete, unambiguous leaf ATX H2 or H3 on UTF-8 boundaries. Copy the exact
+heading line, excluding its line ending. The preamble and document title are
+protected. Every other section is protected unless it is the manifest selection.
+
+The literal ATX heading names `Startup`, `Required startup`, `Startup instructions`,
+`Protected`, and `Protected instructions` match case-insensitively and protect
+their sections and descendants. For other headings, put
+`<!-- brigade:keep -->` or `<!-- brigade:keep until=YYYY-MM-DD -->` under the
+heading. Both protect the section and its descendants in this preview.
+
+Whole-line HTML comments delimit managed blocks. Pair
+`<!-- BEGIN BRIGADE NAME ... -->` with `<!-- END BRIGADE NAME -->` using the
+same case-sensitive name matching `[A-Za-z][A-Za-z0-9_-]*`. The opening marker
+can omit metadata. Pair `<!-- name:start -->`
+with `<!-- name:end -->` using the same case-sensitive, whitespace-free name
+and case-insensitive suffixes.
+The preview refuses selections intersecting protected blocks, malformed or
+unrecognized block-like markers, and ambiguous section boundaries. Protection
+uses these literal conventions. The caller selects reference material.
+
+The destination must be a new Markdown file with an existing parent inside the
+repository and outside the evaluated instruction chain. The preview refuses
+symlinks and unsafe paths. The diff keeps the heading and links to the
+destination. It moves the complete original section there. The preview
+preserves UTF-8 and LF or CRLF and refuses mixed line endings or unsupported
+encodings. A UTF-8 byte order mark remains at the start of the source.
+
+The command prints UTF-8 JSON with the diff, cwd, cap and its provenance, and
+baseline and projected counts for the complete evaluated chain. The manifest
+has a 16,384-byte JSON limit plus one optional final LF. Overflow
+counts selected bytes above the cap. A successful preview exits `0` even if
+overflow remains. A refusal exits `2`. The command reads local inputs and
+prints the projection without applying it.

@@ -543,15 +543,15 @@ def _invalid_number(value: str) -> Any:
     raise _Refusal("invalid_handoff")
 
 
-def _load(files: _Files, path: str) -> _JSON:
+def _load_json(files: _Files, path: str, limit: int) -> Any:
     parent = files.absolute_directory(os.path.dirname(path))
     name = os.path.basename(path)
     fd, before = files.file(parent, name)
-    transport_limit = MAX_ENVELOPE_BYTES + 1
+    transport_limit = limit + 1
     _require(before["size_bytes"] <= transport_limit, "resource_limit")
     raw = _read(fd, transport_limit)
     _require(len(raw) <= transport_limit, "resource_limit")
-    _require(len(raw) <= MAX_ENVELOPE_BYTES or raw.endswith(b"\n"), "resource_limit")
+    _require(len(raw) <= limit or raw.endswith(b"\n"), "resource_limit")
     files.check_file(fd, parent, name, before)
     _require(len(raw) == before["size_bytes"], "inspection_changed")
     # JSON transport is bounded separately from canonical UTF-8 serialization.
@@ -569,27 +569,15 @@ def _load(files: _Files, path: str) -> _JSON:
             raise exc.__cause__ from None
         raise
     files.sources.append((fd, parent, name, before, sha256(raw).hexdigest()))
-    return _schema(value)
+    return value
 
 
-def _account(
-    h: _JSON,
-    files: _Files,
-    directories: dict[str, int],
-    winners: list[tuple[str, str, _JSON]],
-) -> None:
-    remaining = h["settings"]["project_doc_max_bytes"]["value"]
-    cumulative = raw_total = rendered_total = 0
-    for source, (directory, name, identity) in zip(h["sources"], winners, strict=True):
-        parent = directories[directory]
-        fd, before = files.file(parent, name, identity)
-        limit = min(MAX_SOURCE_BYTES, MAX_TOTAL_BYTES - cumulative)
-        raw = _read(fd, limit)
-        _require(len(raw) <= limit, "resource_limit")
-        files.check_file(fd, parent, name, before)
-        _require(len(raw) == before["size_bytes"], "inspection_changed")
-        _require(sha256(raw).hexdigest() == source["sha256"], "inspection_changed")
-        files.sources.append((fd, parent, name, before, source["sha256"]))
+def _project_bytes(raw_sources: list[bytes], cap: int) -> tuple[list[_JSON], _JSON]:
+    """Account for the actual byte buffers in Codex order under the pinned cap."""
+    remaining = cap
+    cumulative = rendered_total = 0
+    rows = []
+    for raw in raw_sources:
         cumulative += len(raw)
         consumed = rendered = 0
         if remaining == 0:
@@ -602,26 +590,80 @@ def _account(
             else:
                 consumed, rendered = len(prefix), len(text.encode("utf-8"))
                 contribution = "truncated" if len(raw) > remaining else "loaded"
-        _require(
-            (
-                source["cumulative_selected_bytes"],
-                source["consumed_raw_bytes"],
-                source["rendered_utf8_bytes"],
-                source["contribution"],
-            )
-            == (cumulative, consumed, rendered, contribution)
-        )
+        rows.append({
+            "cumulative_selected_bytes": cumulative,
+            "consumed_raw_bytes": consumed,
+            "rendered_utf8_bytes": rendered,
+            "contribution": contribution,
+        })
         remaining -= consumed
-        raw_total += consumed
         rendered_total += rendered
+    return rows, {
+        "selected_bytes": cumulative,
+        "consumed_raw_bytes": cap - remaining,
+        "rendered_utf8_bytes": rendered_total,
+    }
+
+
+def _account(
+    h: _JSON,
+    files: _Files,
+    directories: dict[str, int],
+    winners: list[tuple[str, str, _JSON]],
+) -> list[bytes]:
+    cumulative = 0
+    raw_sources = []
+    for source, (directory, name, identity) in zip(h["sources"], winners, strict=True):
+        parent = directories[directory]
+        fd, before = files.file(parent, name, identity)
+        limit = min(MAX_SOURCE_BYTES, MAX_TOTAL_BYTES - cumulative)
+        raw = _read(fd, limit)
+        _require(len(raw) <= limit, "resource_limit")
+        files.check_file(fd, parent, name, before)
+        _require(len(raw) == before["size_bytes"], "inspection_changed")
+        _require(sha256(raw).hexdigest() == source["sha256"], "inspection_changed")
+        files.sources.append((fd, parent, name, before, source["sha256"]))
+        cumulative += len(raw)
+        raw_sources.append(raw)
+    rows, totals = _project_bytes(raw_sources, h["settings"]["project_doc_max_bytes"]["value"])
+    for source, row in zip(h["sources"], rows, strict=True):
+        _require(all(source[key] == value for key, value in row.items()))
+    _require(h["baseline"] == totals)
+    return raw_sources
+
+
+def _inspect(
+    files: _Files, root: str, artifact: str
+) -> tuple[_JSON, dict[str, int], list[bytes]]:
+    """Bind the declared chain and leave its descriptors held by the caller."""
+    h = _schema(_load_json(files, artifact, MAX_ENVELOPE_BYTES))
+    winners = _trace(h)
+    working = root.rstrip("/") + ("/" + h["cwd"] if h["cwd"] != "." else "")
+    _absolute(working or "/")
+    fd = files.absolute_directory(root)
     _require(
-        h["baseline"]
-        == {
-            "selected_bytes": cumulative,
-            "consumed_raw_bytes": raw_total,
-            "rendered_utf8_bytes": rendered_total,
-        }
+        sha256(
+            b"brigade.context_handoff.repository.v1\0" + root.encode("utf-8")
+        ).hexdigest()
+        == h["repository"]["location_sha256"],
+        "inspection_changed",
     )
+    _require(
+        _identity(os.fstat(fd)) == h["repository"]["identity"], "inspection_changed"
+    )
+    directories = {".": fd}
+    for row in h["directories"]:
+        path = row["path"]
+        if path != ".":
+            parent, _, name = path.rpartition("/")
+            fd = files.directory(directories[parent or "."], name)
+            directories[path] = fd
+        _require(
+            _identity(os.fstat(fd)) == row["identity"], "inspection_changed"
+        )
+    for row in [*h["root_marker_observations"], *h["selection_observations"]]:
+        files.observe(directories[row["directory"]], row["name"], row["identity"])
+    return h, directories, _account(h, files, directories, winners)
 
 
 def _error(reason: str) -> _JSON:
@@ -644,37 +686,7 @@ def validate_handoff(*, repo: str | Path, handoff: str | Path) -> _JSON:
         root, artifact = _absolute(repo), _absolute(handoff, required=False)
         with ExitStack() as stack:
             files = _Files(stack)
-            h = _load(files, artifact)
-            winners = _trace(h)
-            working = root.rstrip("/") + ("/" + h["cwd"] if h["cwd"] != "." else "")
-            _absolute(working or "/")
-            fd = files.absolute_directory(root)
-            _require(
-                sha256(
-                    b"brigade.context_handoff.repository.v1\0" + root.encode("utf-8")
-                ).hexdigest()
-                == h["repository"]["location_sha256"],
-                "inspection_changed",
-            )
-            _require(
-                _identity(os.fstat(fd)) == h["repository"]["identity"],
-                "inspection_changed",
-            )
-            directories = {".": fd}
-            for row in h["directories"]:
-                path = row["path"]
-                if path != ".":
-                    parent, _, name = path.rpartition("/")
-                    fd = files.directory(directories[parent or "."], name)
-                    directories[path] = fd
-                _require(
-                    _identity(os.fstat(fd)) == row["identity"], "inspection_changed"
-                )
-            for row in [*h["root_marker_observations"], *h["selection_observations"]]:
-                files.observe(
-                    directories[row["directory"]], row["name"], row["identity"]
-                )
-            _account(h, files, directories, winners)
+            h, _, _ = _inspect(files, root, artifact)
             files.finish()
             return {
                 "schema": "bootstrap_doctor.handoff_validation",

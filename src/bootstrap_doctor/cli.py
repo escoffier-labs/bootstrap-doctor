@@ -10,6 +10,7 @@ Subcommands:
   * ``audit``   - parse + heuristics shortlist + LLM judge, render verdicts.
   * ``trim``    - same flow as audit, then build + (optionally) apply a plan.
   * ``validate-handoff`` - validate explicit local Codex accounting, read-only.
+  * ``preview-codex`` - project one explicit local Codex reference move.
 
 Exit codes:
 
@@ -181,6 +182,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_handoff.add_argument("--repo", required=True, help="Absolute local repository")
     p_handoff.add_argument("--handoff", required=True, help="Local handoff JSON file")
     p_handoff.add_argument("--json", action="store_true", help="Emit canonical UTF-8 JSON")
+
+    p_preview = sub.add_parser(
+        "preview-codex", help="Preview a Codex reference move from a local handoff"
+    )
+    p_preview.add_argument("--repo", required=True, help="Absolute local repository")
+    p_preview.add_argument("--handoff", required=True, help="Local handoff JSON file")
+    p_preview.add_argument("--manifest", required=True, help="Local preview manifest JSON file")
 
     return root
 
@@ -690,17 +698,22 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     # Explicit validation branches before all OpenClaw/config/safety resolution.
-    if args.verb == "validate-handoff":
-        from bootstrap_doctor.handoff import command
-
+    if args.verb in {"validate-handoff", "preview-codex"}:
         try:
-            return command(repo=args.repo, handoff=args.handoff, as_json=args.json)
+            if args.verb == "preview-codex":
+                from bootstrap_doctor.codex_preview import command as preview
+
+                return preview(repo=args.repo, handoff=args.handoff, manifest=args.manifest)
+            from bootstrap_doctor.handoff import command as validate
+
+            return validate(repo=args.repo, handoff=args.handoff, as_json=args.json)
         except KeyboardInterrupt:
             _print_error("interrupted")
             return 130
         except Exception:
             # Keep failures opaque even when legacy diagnostic tracing is enabled.
-            _print_error("unexpected error in handoff validation")
+            operation = "handoff validation" if args.verb == "validate-handoff" else "Codex preview"
+            _print_error(f"unexpected error in {operation}")
             return 3
 
     from bootstrap_doctor.safety import UnsafeTargetError
