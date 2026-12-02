@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from bootstrap_doctor import codex_preview
 from tests.test_handoff import materialize, save
 
 SOURCE = "AGENTS.md"
@@ -213,7 +214,6 @@ def test_protected_heading(tmp_path, name):
         b"## Required startup\n",
         b"## Other title\n<!-- brigade:keep -->\n",
         b"## Other title\n<!-- brigade:keep until=2026-12-31 -->\n",
-        b"## Other title\n<!-- agent:START -->\nmanaged\n<!-- agent:END -->\n",
     ],
 )
 def test_ancestor_protection(tmp_path, parent):
@@ -221,6 +221,36 @@ def test_ancestor_protection(tmp_path, parent):
     repo, artifact, manifest = setup_preview(
         tmp_path, parent + heading + b"\nwords\n", heading=heading
     )
+    refuses(cli(repo, artifact, manifest), "protected_selection")
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        (b"<!-- agent:START -->\nmanaged\n<!-- agent:END -->\n", b""),
+        (b"<!-- END BRIGADE bad metadata -->\n", b""),
+        (b"", b"### Next\n<!-- agent:start -->\nmanaged\n<!-- agent:end -->\n"),
+    ],
+)
+def test_marker_outside_child_selection(tmp_path, before, after):
+    heading = b"### Reference"
+    raw = b"## Parent\n" + before + heading + b"\nwords\n"
+    repo, artifact, manifest = setup_preview(tmp_path, raw + after, heading=heading)
+    manifest["end"] = len(raw)
+    result = cli(repo, artifact, manifest)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout)["destination"]["size_bytes"] == len(
+        heading + b"\nwords\n"
+    )
+
+
+def test_managed_block_spanning_child_protects_selection(tmp_path):
+    heading = b"### Reference"
+    raw = b"## Parent\n<!-- agent:start -->\n" + heading + b"\nwords\n"
+    repo, artifact, manifest = setup_preview(
+        tmp_path, raw + b"### Next\n<!-- agent:end -->\n", heading=heading
+    )
+    manifest["end"] = len(raw)
     refuses(cli(repo, artifact, manifest), "protected_selection")
 
 
@@ -254,6 +284,56 @@ def test_ancestor_protection(tmp_path, parent):
 def test_markers(tmp_path, prefix, body):
     repo, artifact, manifest = setup_preview(tmp_path, prefix + HEADING + b"\n" + body)
     refuses(cli(repo, artifact, manifest), "protected_selection")
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        b"<!--\nEND BRIGADE EXTRA metadata\n-->\n",
+        b"<!--\nBEGIN GENERATED SOME_TOOL\n-->\n",
+        b"<!-- widget\n  :close -->\n",
+        b"<!-- ordinary --> <!--\nwidget:end -->\n",
+    ],
+)
+def test_split_block_like_comments_protect_selection(tmp_path, comment):
+    repo, artifact, manifest = setup_preview(tmp_path, REFERENCE + comment)
+    refuses(cli(repo, artifact, manifest), "protected_selection")
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        b"<div>text</div>\n",
+        b"<details>\nsummary\n</details>\n",
+        b"<section />\n",
+        b"</DIV>\n",
+    ],
+)
+def test_blank_line_terminated_html_hides_heading_even_after_tag_close(tmp_path, html):
+    repo, artifact, manifest = setup_preview(tmp_path, html + REFERENCE)
+    refuses(cli(repo, artifact, manifest), "selection_mismatch")
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        b"<div>\n\n",
+        b"<pre>one line</pre>\n",
+    ],
+)
+def test_heading_after_html_block_termination_can_move(tmp_path, html):
+    repo, artifact, manifest = setup_preview(tmp_path, html + REFERENCE)
+    result = cli(repo, artifact, manifest)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout)["destination"]["size_bytes"] == len(REFERENCE)
+
+
+def test_single_line_html_block_within_selection_can_move(tmp_path):
+    raw = REFERENCE + b"<div>one line</div>\n\n"
+    repo, artifact, manifest = setup_preview(tmp_path, raw)
+    result = cli(repo, artifact, manifest)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert json.loads(result.stdout)["destination"]["size_bytes"] == len(raw)
 
 
 @pytest.mark.parametrize(
@@ -375,6 +455,56 @@ def test_path_and_freshness(tmp_path, case):
         (repo / SOURCE).write_bytes(REFERENCE + b"changed\n")
         reason = "inspection_changed"
     refuses(cli(repo, artifact, manifest), reason)
+
+
+@pytest.mark.parametrize(
+    "existing,destination",
+    [
+        ("Reference.MD", DEST),
+        ("re\u0301fe\u0301rence.md", "docs/Référence.md"),
+    ],
+)
+def test_destination_alias_exists(tmp_path, existing, destination):
+    repo, artifact, manifest = setup_preview(tmp_path, REFERENCE)
+    (repo / "docs" / existing).touch()
+    refuses(
+        cli(repo, artifact, {**manifest, "destination": destination}),
+        "destination_exists",
+    )
+
+
+def test_destination_alias_is_rechecked_after_final_source_validation(
+    tmp_path, monkeypatch
+):
+    repo, artifact, manifest = setup_preview(tmp_path, REFERENCE)
+    manifest_path = artifact.with_name("manifest.json")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    changed_listing = tmp_path / "changed-listing"
+    changed_listing.mkdir()
+    (changed_listing / "REFERENCE.md").touch()
+    docs = (repo / "docs").stat()
+    real_finish = codex_preview._Files.finish
+    real_scandir = os.scandir
+    revalidated = False
+
+    def finish(files):
+        nonlocal revalidated
+        real_finish(files)
+        revalidated = True
+
+    def scandir(path):
+        if (
+            revalidated
+            and isinstance(path, int)
+            and os.path.samestat(os.fstat(path), docs)
+        ):
+            return real_scandir(changed_listing)
+        return real_scandir(path)
+
+    monkeypatch.setattr(codex_preview._Files, "finish", finish)
+    monkeypatch.setattr(os, "scandir", scandir)
+    with pytest.raises(codex_preview._Refusal, match="inspection_changed"):
+        codex_preview._preview(str(repo), str(artifact), str(manifest_path))
 
 
 def test_literal_heading_only_and_closed_code_can_move(tmp_path):

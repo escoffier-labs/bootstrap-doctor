@@ -8,6 +8,7 @@ import re
 import sys
 import unicodedata
 from codecs import BOM_UTF8
+from collections.abc import Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import date
@@ -36,6 +37,7 @@ from bootstrap_doctor.handoff import (
 )
 
 _MAX_MANIFEST_BYTES = 16_384
+_FD_SCANDIR_SUPPORTED = os.scandir in os.supports_fd
 _SCHEMA = "bootstrap_doctor.codex_preview"
 _PROTECTED_HEADINGS = {
     "startup",
@@ -48,19 +50,30 @@ _ATX = re.compile(rb" {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
 _LIST_ITEM = re.compile(rb" {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?: {1,4}|\t)")
 _FENCE = re.compile(rb" {0,3}(`{3,}|~{3,})(.*)")
 _SETEXT = re.compile(rb" {0,3}(?:-+|=+)[ \t]*")
-_HTML = re.compile(
-    rb" {0,3}<(pre|script|style|textarea|details|div|table|section|article|blockquote|"
-    rb"ul|ol|li|p|h[1-6])(?:[ \t/>]|$)",
+_HTML_RAW = re.compile(rb" {0,3}<(?:pre|script|style|textarea)(?:[ \t>]|$)", re.I)
+_HTML_RAW_END = re.compile(rb"</(?:pre|script|style|textarea)>", re.I)
+_HTML_BLANK_END = re.compile(rb"^[ \t]*$")
+_HTML_BLOCK_TAG = re.compile(
+    rb" {0,3}</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|"
+    rb"col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|"
+    rb"form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|"
+    rb"menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|"
+    rb"tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t>]|/>|$)",
     re.IGNORECASE,
 )
 _TAG = re.compile(rb" {0,3}</?[A-Za-z][A-Za-z0-9-]*(?:[ \t/>]|$)")
+_COMPLETE_TAG = re.compile(
+    rb""" {0,3}(?:</[A-Za-z][A-Za-z0-9-]*[ \t]*>|"""
+    rb"""<[A-Za-z][A-Za-z0-9-]*(?:[ \t]+[A-Za-z_:][A-Za-z0-9_.:-]*"""
+    rb"""(?:[ \t]*=[ \t]*(?:"[^"]*"|'[^']*'|[^ \t"'=<>`]+))?)*[ \t]*/?>)[ \t]*"""
+)
 _KEEP = re.compile(rb"brigade:keep(?: until=([0-9]{4}-[0-9]{2}-[0-9]{2}))?")
 _BEGIN = re.compile(rb"BEGIN BRIGADE[ \t]+([A-Za-z][A-Za-z0-9_-]*)(?:[ \t]+.*)?")
 _END = re.compile(rb"END BRIGADE[ \t]+([A-Za-z][A-Za-z0-9_-]*)")
 _COLON = re.compile(rb"([^\s<>]+):(start|end)", re.IGNORECASE)
 _BLOCK_LIKE = re.compile(
     rb"<!--\s*(?:(?P<open>begin|start|open)\b|(?:end|stop|close)\b|"
-    rb"[^\s<>]+[ \t]*:\s*(?:(?P<suffix>start|begin|open)\b|(?:end|stop|close)\b)|brigade\s*:)",
+    rb"[^\s<>]+\s*:\s*(?:(?P<suffix>start|begin|open)\b|(?:end|stop|close)\b)|brigade\s*:)",
     re.IGNORECASE,
 )
 
@@ -82,9 +95,8 @@ class _Marker:
     name: bytes = b""
 
 
-def _marker(line: bytes) -> _Marker | None:
-    comment = line.strip()
-    if comment.startswith(b"<!--") and comment.find(b"-->", 4) == len(comment) - 3:
+def _marker(comment: bytes, *, whole_line: bool) -> _Marker | None:
+    if whole_line and comment.endswith(b"-->"):
         inner = comment[4:-3].strip()
         if keep := _KEEP.fullmatch(inner):
             if keep[1]:
@@ -99,12 +111,21 @@ def _marker(line: bytes) -> _Marker | None:
             return _Marker("end", "brigade", end[1])
         if colon := _COLON.fullmatch(inner):
             return _Marker(colon[2].lower().decode("ascii"), "colon", colon[1])
-    if suspect := _BLOCK_LIKE.search(line):
+    if suspect := _BLOCK_LIKE.search(comment):
         action = (
             "unknown_start" if suspect["open"] or suspect["suffix"] else "malformed"
         )
         return _Marker(action)
     return None
+
+
+def _comments(data: bytes, cursor: int, line_end: int) -> Iterator[tuple[int, int]]:
+    """Collect each comment opened on this line, including its continuation."""
+    while (left := data.find(b"<!--", cursor, line_end)) >= 0:
+        close = data.find(b"-->", left + 4)
+        right = len(data) if close < 0 else close + 3
+        yield left, right
+        cursor = right
 
 
 def _heading_name(match: re.Match[bytes]) -> str:
@@ -127,7 +148,9 @@ def _boundaries(
     fence: bytes | None = None
     opaque_end: re.Pattern[bytes] | None = None
     opaque_start = 0
+    html_opening_end = 0
     opaque_is_html = False
+    comment_end = 0
     previous = b""
     list_indent = 0
     bom_size = len(BOM_UTF8) if data.startswith(BOM_UTF8) else 0
@@ -138,13 +161,13 @@ def _boundaries(
         line = raw_line.rstrip(b"\r\n")
         preceding, previous = previous, line
         if opaque_end is not None:
-            if close := opaque_end.search(line):
+            if opaque_end.search(line):
                 if opaque_is_html:
-                    ambiguous.append((opaque_start, offset))
-                if line.rfind(b"<!--", close.end()) > line.rfind(b"-->", close.end()):
-                    opaque_end = re.compile(rb"-->")
-                else:
-                    opaque_end = None
+                    if opaque_end is not _HTML_BLANK_END:
+                        ambiguous.append((opaque_start, offset))
+                    elif start > html_opening_end:
+                        ambiguous.append((opaque_start, start))
+                opaque_end = None
                 opaque_is_html = False
             continue
         if fence is not None:
@@ -157,31 +180,85 @@ def _boundaries(
             opaque_end = re.compile(rb"^(?:---|\.\.\.)$")
             continue
 
-        marker = _marker(line)
-        if marker is not None:
-            if ancestors:
+        in_comment = comment_end > start
+        if not in_comment:
+            fenced = _FENCE.fullmatch(line)
+            if fenced and (fenced[1][0] == ord("~") or b"`" not in fenced[2]):
+                fence, opaque_start = fenced[1], start
+                continue
+
+        indent = len(line) - len(line.lstrip(b" "))
+        if not in_comment and line.strip() and list_indent and indent < list_indent:
+            list_indent = 0
+        in_list = list_indent != 0 and indent >= list_indent
+        if not in_comment:
+            raw_html = _HTML_RAW.match(line)
+            block_tag = _HTML_BLOCK_TAG.match(line)
+            other_tag = not block_tag and _TAG.match(line)
+            if in_list and (raw_html or block_tag or other_tag):
+                ambiguous.append((start, len(data)))
+                break
+            if raw_html:
+                if not _HTML_RAW_END.search(line):
+                    opaque_end, opaque_start, opaque_is_html = (
+                        _HTML_RAW_END,
+                        start,
+                        True,
+                    )
+                continue
+            if other_tag and (
+                not _COMPLETE_TAG.fullmatch(line)
+                or (preceding.strip() and not _ATX.fullmatch(preceding))
+            ):
+                # An arbitrary tag can be inline HTML. Guessing its block
+                # extent could hide a protected heading or keep marker.
+                ambiguous.append((start, len(data)))
+                break
+            if block_tag or other_tag:
+                opaque_end, opaque_start, opaque_is_html = _HTML_BLANK_END, start, True
+                html_opening_end = offset
+                continue
+            if indent <= 3 and line.startswith((b"<?", b"<![CDATA["), indent):
+                delimiter = b"?>" if line.startswith(b"<?", indent) else b"]]>"
+                if delimiter not in line:
+                    opaque_end, opaque_start = re.compile(re.escape(delimiter)), start
+                continue
+            if re.match(rb" {0,3}<![A-Za-z]", line):
+                if b">" not in line:
+                    opaque_end, opaque_start = re.compile(rb">"), start
+                continue
+
+        for left, right in _comments(data, max(start, comment_end), offset):
+            comment = data[left:right]
+            prefix = data[start:left]
+            whole_line = (
+                right <= offset
+                and not prefix.strip()
+                and not data[right:offset].strip()
+            )
+            if right > offset or not comment.endswith(b"-->"):
+                comment_end = right
+                if len(prefix) > 3 or prefix.strip(b" ") or in_list:
+                    # Inline or nested comments can end at a Markdown boundary.
+                    ambiguous.append((start, len(data)))
+                elif not comment.endswith(b"-->"):
+                    ambiguous.append((start, right))
+            marker = _marker(comment, whole_line=whole_line)
+            if marker is None:
+                continue
+            if marker.action == "keep" and ancestors:
                 ancestors[-1].protected = True
             if marker.action in {"start", "unknown_start"}:
-                managed.append((marker, start))
+                managed.append((marker, left))
             elif marker.action == "end" and managed:
                 opening, block_start = managed[-1]
                 if (marker.family, marker.name) == (opening.family, opening.name):
-                    protected.append((block_start, offset))
+                    protected.append((block_start, right))
                     managed.pop()
-            protected.append((start, offset))
-            if line.rfind(b"<!--") > line.rfind(b"-->"):
-                opaque_end, opaque_start = re.compile(rb"-->"), start
-            continue
+            protected.append((left, right))
 
-        fenced = _FENCE.fullmatch(line)
-        if fenced and (fenced[1][0] == ord("~") or b"`" not in fenced[2]):
-            fence, opaque_start = fenced[1], start
+        if in_comment:
             continue
-
-        indent = len(line) - len(line.lstrip(b" "))
-        if line.strip() and list_indent and indent < list_indent:
-            list_indent = 0
-        in_list = list_indent != 0 and indent >= list_indent
         if not in_list and (item := _LIST_ITEM.match(line)):
             list_indent = len(item[0].expandtabs(4))
         match = _ATX.fullmatch(line)
@@ -207,29 +284,6 @@ def _boundaries(
         elif _SETEXT.fullmatch(line) and preceding.strip() and ancestors:
             # A possible Setext boundary may change which bytes belong to an ATX section.
             ambiguous.append((ancestors[-1].start, offset))
-
-        if html := _HTML.match(line):
-            opaque_is_html = True
-            opaque_end = re.compile(rb"</" + html[1] + rb"[ \t]*>", re.IGNORECASE)
-            # Treat raw HTML as opaque if it spans lines. A heading inside it
-            # cannot establish a Markdown section boundary.
-            if opaque_end.search(line) or line.rstrip().endswith(b"/>"):
-                opaque_end = None
-                opaque_is_html = False
-        elif _TAG.match(line):
-            # Other HTML blocks can obscure headings until the next blank line.
-            opaque_end = re.compile(rb"^[ \t]*$")
-            opaque_is_html = True
-        elif line.lstrip(b" ").startswith((b"<?", b"<![CDATA[")):
-            delimiter = b"?>" if b"<?" in line else b"]]>"
-            if delimiter not in line:
-                opaque_end = re.compile(re.escape(delimiter))
-        elif re.match(rb" {0,3}<![A-Za-z]", line) and b">" not in line:
-            opaque_end = re.compile(rb">")
-        elif line.rfind(b"<!--") > line.rfind(b"-->"):
-            opaque_end = re.compile(rb"-->")
-        if opaque_end is not None:
-            opaque_start = start
 
     if opaque_end is not None or fence is not None:
         ambiguous.append((opaque_start, len(data)))
@@ -303,7 +357,13 @@ def _manifest(files: _Files, path: str) -> _JSON:
 def _path_key(name: str) -> str:
     # Refuse case and normalization aliases even if the current filesystem
     # distinguishes them. Compare actual directory identities as well.
-    return unicodedata.normalize("NFC", name.casefold())
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
+def _require_no_alias(parent: int, basename: str, reason: str) -> None:
+    key = _path_key(basename)
+    with os.scandir(parent) as siblings:
+        _require(not any(_path_key(entry.name) == key for entry in siblings), reason)
 
 
 def _destination(
@@ -311,7 +371,7 @@ def _destination(
     directories: dict[str, int],
     h: _JSON,
     path: str,
-) -> None:
+) -> int:
     parts = path.split("/")
     _require(
         path.lower().endswith(".md")
@@ -351,7 +411,9 @@ def _destination(
             "destination_in_chain",
         )
     _require(_metadata(parent, basename) is None, "destination_exists")
+    _require_no_alias(parent, basename, "destination_exists")
     files.observe(parent, basename, None)
+    return parent
 
 
 def _patch_name(path: str) -> bytes:
@@ -416,7 +478,7 @@ def _plan(
     directories: dict[str, int],
     raws: list[bytes],
     manifest: _JSON,
-) -> _JSON:
+) -> tuple[_JSON, int]:
     source = manifest["source"]
     index = next((i for i, row in enumerate(h["sources"]) if row["path"] == source), -1)
     _require(index >= 0, "source_not_selected")
@@ -424,7 +486,7 @@ def _plan(
     raw = raws[index]
     section, ending = _selection(raw, manifest)
     destination = manifest["destination"]
-    _destination(files, directories, h, destination)
+    parent = _destination(files, directories, h, destination)
     moved = raw[section.start : section.end]
     link = quote(relpath(destination, os.path.dirname(source) or "."), safe="/.")
     breadcrumb = b"See [reference](" + link.encode("ascii") + b")."
@@ -469,7 +531,7 @@ def _plan(
         raw[section.end :],
     )
     diff += _diff(b"/dev/null", _patch_name("b/" + destination), b"", moved)
-    return {
+    plan = {
         "schema": _SCHEMA,
         "schema_version": 1,
         "status": "preview",
@@ -486,6 +548,7 @@ def _plan(
         "diff": diff.decode("utf-8"),
         "limitations": h["limitations"],
     }
+    return plan, parent
 
 
 def _with_overflow(totals: _JSON, cap: int) -> _JSON:
@@ -493,15 +556,18 @@ def _with_overflow(totals: _JSON, cap: int) -> _JSON:
 
 
 def _preview(repo: str, handoff: str, manifest: str) -> _JSON:
-    _require(_POSIX_SUPPORTED, "unsupported_platform")
+    _require(_POSIX_SUPPORTED and _FD_SCANDIR_SUPPORTED, "unsupported_platform")
     with ExitStack() as stack:
         files = _Files(stack)
         h, directories, raws = _inspect(
             files, _absolute(repo), _absolute(handoff, required=False)
         )
         selection = _manifest(files, _absolute(manifest, required=False))
-        plan = _plan(files, h, directories, raws, selection)
+        plan, parent = _plan(files, h, directories, raws, selection)
         files.finish()
+        _require_no_alias(
+            parent, os.path.basename(selection["destination"]), "inspection_changed"
+        )
         return plan
 
 

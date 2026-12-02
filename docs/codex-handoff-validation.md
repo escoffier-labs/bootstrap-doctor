@@ -140,10 +140,13 @@ uses these literal conventions. The caller selects reference material.
 
 The destination must be a new Markdown file with an existing parent inside the
 repository and outside the evaluated instruction chain. The preview refuses
-symlinks and unsafe paths. The diff keeps the heading and links to the
-destination. It moves the complete original section there. The preview
-preserves UTF-8 and LF or CRLF and refuses mixed line endings or unsupported
-encodings. A UTF-8 byte order mark remains at the start of the source.
+symlinks, unsafe paths, and sibling names that match the destination after
+Unicode normalization and case folding. The diff keeps the heading and links
+to the destination. It moves the complete original section there without
+rewriting its bytes. Relative links in the moved section may resolve
+differently from the new location. The preview preserves UTF-8 and LF or CRLF
+and refuses mixed line endings or unsupported encodings. A UTF-8 byte order
+mark remains at the start of the source.
 
 The command prints UTF-8 JSON with the diff, cwd, cap and its provenance, and
 baseline and projected counts for the complete evaluated chain. The manifest
