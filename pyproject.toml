@@ -20,7 +20,7 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-  "requests>=2.31",
+  "requests>=2.34.2",
 ]
 
 [project.urls]
@@ -32,15 +32,15 @@ bootstrap-doctor = "bootstrap_doctor.cli:main"
 
 [project.optional-dependencies]
 brigade = [
-  "brigade-cli>=0.8.0",
+  "brigade-cli>=0.33.0",
 ]
 dev = [
-  "build>=1.2",
-  "mypy>=1.10",
-  "pip-audit>=2.7",
-  "pytest>=8.0",
-  "ruff>=0.5",
-  "types-requests>=2.31",
+  "build>=1.6.1",
+  "mypy>=2.4.1",
+  "pip-audit>=2.10.1",
+  "pytest>=9.2.0",
+  "ruff>=0.17.6",
+  "types-requests>=2.33.0.20261030",
 ]
 
 [tool.hatch.build.targets.wheel]
